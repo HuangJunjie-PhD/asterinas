@@ -167,10 +167,23 @@ struct PteLayout {
 impl PteLayout {
     fn current() -> Self {
         #[cfg(feature = "cvm_guest")]
-        let addr_limit = 1 << 51;
+        {
+            Self::from_shared_mask(::tdx_guest::shared_mask() as usize)
+        }
         #[cfg(not(feature = "cvm_guest"))]
-        let addr_limit = 1 << 52;
+        {
+            Self {
+                addr_limit: 1 << 52,
+            }
+        }
+    }
 
+    #[cfg(feature = "cvm_guest")]
+    fn from_shared_mask(mask: usize) -> Self {
+        // Before init_tdx and on non-TD boots the mask is zero. Preserve
+        // the existing CVM layout in that case. The Linux boot path calls
+        // init_tdx on the BSP before building the kernel page tables.
+        let addr_limit = if mask == 0 { 1 << 51 } else { mask };
         Self { addr_limit }
     }
 
@@ -300,7 +313,9 @@ impl PodOnce for PageTableEntry {}
 //  - `from_usize` and `into_usize` are not overridden;
 //  - the same layout bounds both address encoding and extraction. The
 //    shared bit lies outside the address mask and is used only for leaves.
-//    Intermediate entries use the base-page mask at every level;
+//    Intermediate entries use the base-page mask at every level. The
+//    TD mask is fixed before OSTD starts using these page tables and
+//    remains unchanged for their lifetime;
 //  - a zeroed PTE represents an absent entry.
 unsafe impl PteTrait for PageTableEntry {
     fn from_repr(repr: &PteScalar, level: PagingLevel) -> Self {
@@ -342,6 +357,32 @@ mod test {
     use crate::{mm::CachePolicy, prelude::ktest};
 
     #[ktest]
+    fn boot_address_limit() {
+        #[cfg(feature = "cvm_guest")]
+        {
+            assert_eq!(PteLayout::from_shared_mask(0).addr_limit, 1 << 51);
+            for bit in [1usize << 47, 1usize << 51] {
+                assert_eq!(PteLayout::from_shared_mask(bit).addr_limit, bit);
+            }
+        }
+        #[cfg(not(feature = "cvm_guest"))]
+        assert_eq!(PteLayout::current().addr_limit, 1 << 52);
+    }
+
+    #[cfg(feature = "cvm_guest")]
+    #[ktest]
+    fn shared_leaf_uses_active_mask() {
+        let mask = ::tdx_guest::shared_mask() as usize;
+        let expected = if mask == 0 { 1 << 51 } else { mask };
+        let mut prop = PageProperty::new_user(PageFlags::RW, CachePolicy::Writeback);
+        prop.priv_flags |= PrivFlags::SHARED;
+        let repr = PteScalar::Mapped(PAGE_SIZE, prop);
+        let entry = PageTableEntry::from_repr(&repr, 1);
+        assert_eq!(entry.0 & 0xf_ffff_ffff_f000, PAGE_SIZE | expected);
+        assert_eq!(entry.to_repr(1), repr);
+    }
+
+    #[ktest]
     fn page_address_masks() {
         for width in [47, 51, 52] {
             let limit = 1usize << width;
@@ -372,7 +413,7 @@ mod test {
     #[ktest]
     fn shared_leaf_round_trip() {
         for bit in [1usize << 47, 1usize << 51] {
-            let layout = PteLayout { addr_limit: bit };
+            let layout = PteLayout::from_shared_mask(bit);
             for level in 1..=3 {
                 let addr = bit - (1 << 30);
                 let mut prop = PageProperty::new_user(PageFlags::RW, CachePolicy::Uncacheable);

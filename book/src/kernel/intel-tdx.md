@@ -79,6 +79,54 @@ go to the project folder to build and run Asterinas.
 If everything goes well,
 Asterinas is now up and running inside a TD.
 
+## Check attestation inside a TD
+
+Choose the interface according to what you need to check.
+Only the quote path below needs a Quote Generation Service (QGS).
+
+### Request a local report
+
+Open `/dev/tdx_guest` and issue `TDX_CMD_GET_REPORT0`
+using the [Linux TDX guest ABI](https://github.com/torvalds/linux/blob/master/include/uapi/linux/tdx-guest.h).
+Set all 64 bytes of `reportdata` in a `struct tdx_report_req` before the ioctl.
+On success, compare the REPORTDATA field in the 1024-byte TDREPORT
+with the input.
+Repeat with a different input to check that the report was refreshed.
+This checks the local report interface.
+A remote verifier needs a signed quote.
+
+### Request a quote
+
+Configure the VMM to reach a QGS and mount configfs at `/sys/kernel/config`.
+Create a fresh directory under `/sys/kernel/config/tsm/report/` for each request.
+Write the 64 bytes of report data to its `inblob` file in one binary write,
+check the write count, then read the binary quote from `outblob`.
+Remove the request directory when finished.
+
+The QGS helps the guest obtain a quote.
+A verifier must check the signature and attestation collateral,
+apply its TCB and measurement policy,
+and check that REPORTDATA binds the quote to its fresh challenge.
+See the [Linux TDX attestation overview](https://docs.kernel.org/arch/x86/tdx.html).
+
+### Read measurement registers
+
+The measurement files under
+`/sys/devices/virtual/misc/tdx_guest/measurements/`
+contain binary values.
+For example, these read-only checks should each count 48 bytes:
+
+```sh
+cd /sys/devices/virtual/misc/tdx_guest/measurements/ || exit 1
+wc -c < mrtd:sha384
+wc -c < rtmr0:sha384
+```
+
+The regression runner in `test/initramfs/src/regression/intel_tdx/run_test.sh`
+currently skips `gen_quote` on the self-hosted test setup.
+Its `tsm_mr` test extends the runtime measurement registers.
+Run it only in a disposable TD if the original measurements must be preserved.
+
 ## Using GDB to debug
 
 A Trust Domain (TD) is debuggable if its `ATTRIBUTES.DEBUG` bit is 1.

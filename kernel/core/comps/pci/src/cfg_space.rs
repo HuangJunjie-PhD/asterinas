@@ -557,3 +557,32 @@ fn decode_size(size_encoded: u64, kind: BarKind) -> u64 {
     let size_masked = size_encoded & mask;
     size_masked & !(size_masked - 1)
 }
+
+#[cfg(ktest)]
+mod test {
+    use ostd::prelude::ktest;
+
+    use super::{BarKind, decode_size};
+
+    #[ktest]
+    fn decode_bar_sizes() {
+        // Use the combined sizing values passed by MemoryBar and IoBar.
+        for (kind, encoded, expected) in [
+            // A 32-bit memory BAR with its upper half filled with ones.
+            (BarKind::Memory, 0xffff_ffff_ffff_f008, 1 << 12),
+            (BarKind::Io, 0x0000_ff01, 1 << 8),
+            (BarKind::Memory, 0xffff_ffff_ffe0_0004, 1 << 21),
+            // The device implements only the low 40 address bits.
+            (BarKind::Memory, 0x0000_00ff_fff0_0004, 1 << 20),
+            // Only the type bits are set in the low word of these 64-bit BARs.
+            (BarKind::Memory, 0xffff_ffff_0000_0004, 1 << 32),
+            (BarKind::Memory, 0xffff_fffc_0000_0004, 1 << 34),
+        ] {
+            assert_eq!(
+                decode_size(encoded, kind),
+                expected,
+                "BAR mask {encoded:#x}"
+            );
+        }
+    }
+}

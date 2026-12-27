@@ -62,9 +62,6 @@ bitflags::bitflags! {
         /// Indicates that the mapping is present in all address spaces, so it isn't flushed from
         /// the TLB on an address space switch.
         const GLOBAL        = 1 << 8;
-        /// TDX shared bit.
-        #[cfg(feature = "cvm_guest")]
-        const SHARED        = 1 << 51;
 
         /// Ignored by the hardware. Free to use.
         const HIGH_IGN1     = 1 << 52;
@@ -160,31 +157,35 @@ macro_rules! parse_flags {
     };
 }
 
-impl PageTableEntry {
-    cfg_select! {
-        feature = "cvm_guest" => {
-            const PHYS_ADDR_MASK_LVL1: usize = 0x7_ffff_ffff_f000;
-            const PHYS_ADDR_MASK_LVL2: usize = 0x7_ffff_ffe0_0000;
-            const PHYS_ADDR_MASK_LVL3: usize = 0x7_ffff_c000_0000;
-        }
-        _ => {
-            const PHYS_ADDR_MASK_LVL1: usize = 0xf_ffff_ffff_f000;
-            const PHYS_ADDR_MASK_LVL2: usize = 0xf_ffff_ffe0_0000;
-            const PHYS_ADDR_MASK_LVL3: usize = 0xf_ffff_c000_0000;
-        }
+/// The exclusive upper bound for an untagged physical address. In a TD
+/// this is also the bit that identifies a shared leaf mapping.
+#[derive(Clone, Copy)]
+struct PteLayout {
+    addr_limit: usize,
+}
+
+impl PteLayout {
+    fn current() -> Self {
+        #[cfg(feature = "cvm_guest")]
+        let addr_limit = 1 << 51;
+        #[cfg(not(feature = "cvm_guest"))]
+        let addr_limit = 1 << 52;
+
+        Self { addr_limit }
     }
 
-    const CHILD_PT_ADDR_MASK: usize = Self::PHYS_ADDR_MASK_LVL1;
-
-    fn pa_mask_at_level(level: PagingLevel) -> usize {
-        match level {
-            1 => Self::PHYS_ADDR_MASK_LVL1,
-            2 => Self::PHYS_ADDR_MASK_LVL2,
-            3 => Self::PHYS_ADDR_MASK_LVL3,
+    fn addr_mask(self, level: PagingLevel) -> usize {
+        let offset_bits = match level {
+            1 => 12,
+            2 => 21,
+            3 => 30,
             _ => panic!("invalid level {} for page entry", level),
-        }
+        };
+        (self.addr_limit - 1) & (usize::MAX << offset_bits)
     }
+}
 
+impl PageTableEntry {
     fn is_present(&self) -> bool {
         // For PT children, `PRESENT` should be set; for huge pages, `HUGE`
         // should be set; for leaf child pages, `PAT`, which is the same bit as
@@ -192,7 +193,7 @@ impl PageTableEntry {
         self.0 & PteFlags::PRESENT.bits() != 0 || self.0 & PteFlags::HUGE.bits() != 0
     }
 
-    fn prop(&self) -> PageProperty {
+    fn prop(&self, _layout: PteLayout) -> PageProperty {
         let flags = parse_flags!(self.0, PteFlags::PRESENT, PageFlags::R)
             | parse_flags!(self.0, PteFlags::WRITABLE, PageFlags::W)
             | parse_flags!(!self.0, PteFlags::NO_EXECUTE, PageFlags::X)
@@ -205,7 +206,11 @@ impl PageTableEntry {
             | parse_flags!(self.0, PteFlags::HIGH_IGN1, PrivFlags::AVAIL1);
 
         #[cfg(feature = "cvm_guest")]
-        let priv_flags = priv_flags | parse_flags!(self.0, PteFlags::SHARED, PrivFlags::SHARED);
+        let priv_flags = if self.0 & _layout.addr_limit != 0 {
+            priv_flags | PrivFlags::SHARED.bits() as usize
+        } else {
+            priv_flags
+        };
 
         // Determine cache policy from PCD, PWT bits.
         let cache = flags_to_cache_policy(PteFlags::from_bits_truncate(self.0));
@@ -224,7 +229,7 @@ impl PageTableEntry {
         PageTableFlags::from_bits(bits as u8).unwrap()
     }
 
-    fn new_page(paddr: Paddr, level: PagingLevel, prop: PageProperty) -> Self {
+    fn new_page(paddr: Paddr, level: PagingLevel, prop: PageProperty, layout: PteLayout) -> Self {
         let mut flags = PteFlags::HUGE.bits();
 
         flags |= parse_flags!(prop.flags.bits(), PageFlags::R, PteFlags::PRESENT)
@@ -241,21 +246,21 @@ impl PageTableEntry {
             | parse_flags!(prop.priv_flags.bits(), PrivFlags::USER, PteFlags::USER)
             | parse_flags!(prop.priv_flags.bits(), PrivFlags::GLOBAL, PteFlags::GLOBAL);
         #[cfg(feature = "cvm_guest")]
-        {
-            flags |= parse_flags!(prop.priv_flags.bits(), PrivFlags::SHARED, PteFlags::SHARED);
+        if prop.priv_flags.contains(PrivFlags::SHARED) {
+            flags |= layout.addr_limit;
         }
 
         flags |= cache_policy_to_flags(prop.cache).bits();
 
         assert_eq!(
-            paddr & !Self::pa_mask_at_level(level),
+            paddr & !layout.addr_mask(level),
             0,
             "page physical address contains invalid bits"
         );
         Self(paddr | flags)
     }
 
-    fn new_pt(paddr: Paddr, flags: PageTableFlags) -> Self {
+    fn new_pt(paddr: Paddr, flags: PageTableFlags, layout: PteLayout) -> Self {
         // In x86 if it's an intermediate PTE, it's better to have the same permissions
         // as the most permissive child (to reduce hardware page walk accesses). But we
         // don't have a mechanism to keep it generic across architectures, thus just
@@ -267,11 +272,25 @@ impl PageTableEntry {
             | parse_flags!(flags.bits(), PageTableFlags::AVAIL2, PteFlags::HIGH_IGN2);
 
         assert_eq!(
-            paddr & !Self::CHILD_PT_ADDR_MASK,
+            paddr & !layout.addr_mask(1),
             0,
             "page table physical address contains invalid bits"
         );
         Self(paddr | flags)
+    }
+
+    fn decode(&self, level: PagingLevel, layout: PteLayout) -> PteScalar {
+        if !self.is_present() {
+            return PteScalar::Absent;
+        }
+
+        if self.0 & PteFlags::HUGE.bits() != 0 {
+            let paddr = self.0 & layout.addr_mask(level);
+            PteScalar::Mapped(paddr, self.prop(layout))
+        } else {
+            let paddr = self.0 & layout.addr_mask(1);
+            PteScalar::PageTable(paddr, self.pt_flags())
+        }
     }
 }
 
@@ -279,29 +298,25 @@ impl PodOnce for PageTableEntry {}
 
 // SAFETY: The implementation is safe because:
 //  - `from_usize` and `into_usize` are not overridden;
-//  - `from_repr` and `repr` are correctly implemented;
+//  - the same layout bounds both address encoding and extraction. The
+//    shared bit lies outside the address mask and is used only for leaves.
+//    Intermediate entries use the base-page mask at every level;
 //  - a zeroed PTE represents an absent entry.
 unsafe impl PteTrait for PageTableEntry {
     fn from_repr(repr: &PteScalar, level: PagingLevel) -> Self {
         match repr {
             PteScalar::Absent => PageTableEntry(0),
-            PteScalar::PageTable(paddr, flags) => Self::new_pt(*paddr, *flags),
-            PteScalar::Mapped(paddr, prop) => Self::new_page(*paddr, level, *prop),
+            PteScalar::PageTable(paddr, flags) => {
+                Self::new_pt(*paddr, *flags, PteLayout::current())
+            }
+            PteScalar::Mapped(paddr, prop) => {
+                Self::new_page(*paddr, level, *prop, PteLayout::current())
+            }
         }
     }
 
     fn to_repr(&self, level: PagingLevel) -> PteScalar {
-        if !self.is_present() {
-            return PteScalar::Absent;
-        }
-
-        if self.0 & PteFlags::HUGE.bits() != 0 {
-            let paddr = self.0 & Self::pa_mask_at_level(level);
-            PteScalar::Mapped(paddr, self.prop())
-        } else {
-            let paddr = self.0 & Self::CHILD_PT_ADDR_MASK;
-            PteScalar::PageTable(paddr, self.pt_flags())
-        }
+        self.decode(level, PteLayout::current())
     }
 }
 
@@ -318,5 +333,56 @@ pub(super) fn enable_essential_features() {
         Efer::update(|efer| {
             *efer |= EferFlags::NO_EXECUTE_ENABLE;
         });
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use super::*;
+    use crate::{mm::CachePolicy, prelude::ktest};
+
+    #[ktest]
+    fn page_address_masks() {
+        for width in [47, 51, 52] {
+            let limit = 1usize << width;
+            let layout = PteLayout { addr_limit: limit };
+            for (level, size) in [(1, 4096), (2, 1 << 21), (3, 1 << 30)] {
+                assert_eq!(layout.addr_mask(level), limit - size);
+                let prop = PageProperty::new_user(PageFlags::RW, CachePolicy::Writeback);
+                let addr = limit - size;
+                let entry = PageTableEntry::new_page(addr, level, prop, layout);
+                assert_eq!(entry.decode(level, layout), PteScalar::Mapped(addr, prop));
+            }
+
+            let flags = PageTableFlags::all();
+            let addr = limit - PAGE_SIZE;
+            let entry = PageTableEntry::new_pt(addr, flags, layout);
+            assert_eq!(entry.0 & 0xf_ffff_ffff_f000, addr);
+            for level in 2..=4 {
+                assert_eq!(
+                    entry.decode(level, layout),
+                    PteScalar::PageTable(addr, flags)
+                );
+            }
+            assert_eq!(PageTableEntry(0).decode(4, layout), PteScalar::Absent);
+        }
+    }
+
+    #[cfg(feature = "cvm_guest")]
+    #[ktest]
+    fn shared_leaf_round_trip() {
+        for bit in [1usize << 47, 1usize << 51] {
+            let layout = PteLayout { addr_limit: bit };
+            for level in 1..=3 {
+                let addr = bit - (1 << 30);
+                let mut prop = PageProperty::new_user(PageFlags::RW, CachePolicy::Uncacheable);
+                let private = PageTableEntry::new_page(addr, level, prop, layout);
+                assert_eq!(private.0 & bit, 0);
+                prop.priv_flags |= PrivFlags::SHARED;
+                let shared = PageTableEntry::new_page(addr, level, prop, layout);
+                assert_eq!(private.0 ^ shared.0, bit);
+                assert_eq!(shared.decode(level, layout), PteScalar::Mapped(addr, prop));
+            }
+        }
     }
 }

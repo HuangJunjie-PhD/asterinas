@@ -4,6 +4,8 @@
 
 set -e
 
+./get_report/get_report
+
 if [ -e /dev/tdx_guest ]; then
     # FIXME: Re-enable it once remote attestation works on the self-hosted runner.
     # ./gen_quote/gen_quote
